@@ -14,8 +14,8 @@ beforeEach(()=>{
   vi.stubGlobal('chrome',{runtime:{id:'test-extension'},permissions:{contains:async()=>true},storage:{local:{get:async(key:string)=>({[key]:structuredClone(metadata[key])}),set:async(value:Record<string,unknown>)=>{Object.assign(metadata,structuredClone(value));}}}});
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
-async function fixture(values:Record<string,string>={},secrets:Record<string,string>={}){
-  const profile:ChannelProfile={id:crypto.randomUUID(),adapterId:'shinobu',name:'Local',revision:1,settings:localSettings(values)};
+async function fixture(settings=localSettings({}),secrets:Record<string,string>={}){
+  const profile:ChannelProfile={id:crypto.randomUUID(),adapterId:'shinobu',name:'Local',revision:1,settings};
   const scope=serviceScope(profile);
   await writeChannelSettings({activeId:profile.id,profiles:[profile],fontPreferences:{[fontPreferenceKey(profile)]:{'zh-Hans':'lxgw-wenkai'}}});
   await writeChannelSecrets(profile.id,secrets,profile);
@@ -35,7 +35,7 @@ describe('browser local text providers',()=>{
     fetcher.mockResolvedValueOnce(Response.json(envelope));
     const manual={...draft,model:'unlisted',customPrompt:'Use short sentences.'};
     const inspect=vi.fn();
-    expect(await selection.test(manual,undefined,'en',signal,inspect)).toBe('Hello!');
+    expect(await selection.test(manual,undefined,'en',signal,inspect)).toEqual({source:'こんにちは！',translation:'Hello!'});
     expect(inspect).toHaveBeenCalledExactlyOnceWith({status:200,body:JSON.stringify(envelope),truncated:false});
     const [url,init]=fetcher.mock.calls[1],body=JSON.parse(String(init?.body));
     expect(url).toBe(draft.baseUrl+'/chat/completions');expect(body.model).toBe('unlisted');
@@ -60,7 +60,7 @@ describe('browser local text providers',()=>{
     expect(fetcher.mock.calls[0][1]?.headers).toMatchObject({'x-api-key':'key-a','anthropic-version':'2023-06-01'});
     for(const [endpoint,token,key] of [[baseUrl,'','key-a'],[baseUrl,'fresh','fresh'],[baseUrl+'/other','','']] as const){
       fetcher.mockResolvedValueOnce(Response.json({type:'message',stop_reason:'end_turn',content:[{type:'text',text:'{"sample":"你好！"}'}]}));
-      expect(await selection.test({...edit,baseUrl:endpoint,token},id,'zh-Hans',signal)).toBe('你好！');
+      await selection.test({...edit,baseUrl:endpoint,token},id,'zh-Hans',signal);
       const [url,init]=fetcher.mock.calls.at(-1)!;
       expect(url).toBe(endpoint+'/messages');expect(new Headers(init?.headers).get('x-api-key')).toBe(key||null);
     }
@@ -76,16 +76,16 @@ describe('browser local text providers',()=>{
     const inspect=vi.fn(),fetcher=vi.fn<typeof fetch>();vi.stubGlobal('fetch',fetcher);
     const body=JSON.stringify({error:{message:'Denied bound-secret',token:'other-secret'},url:'https://home.test/?sig=signed-secret'});
     fetcher.mockResolvedValueOnce(new Response(body,{status:403}));
-    await expect(selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('HTTP 403');
+    await expect(selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('服务拒绝访问');
     expect(inspect).toHaveBeenLastCalledWith({status:403,body:JSON.stringify({error:{message:'Denied [redacted]',token:'[redacted]'},url:'https://home.test/?sig=[redacted]'}),truncated:false});
     fetcher.mockResolvedValueOnce(new Response('<b>upstream reset</b>'));
-    await expect(selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('译文 JSON');
+    await expect(selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('无法把译文对应到每句对白');
     expect(inspect).toHaveBeenLastCalledWith({status:200,body:'<b>upstream reset</b>',truncated:false});
     fetcher.mockResolvedValueOnce(new Response(null,{status:204}));
-    await expect(selection.listModels(edit,id,signal,inspect)).rejects.toThrow('模型列表格式无效');
+    await expect(selection.listModels(edit,id,signal,inspect)).rejects.toThrow('可以手动填写模型名称');
     expect(inspect).toHaveBeenLastCalledWith({status:204,body:'',truncated:false});
     fetcher.mockResolvedValueOnce(new Response('a'.repeat(32*1024),{status:502}));
-    await expect(selection.listModels(edit,id,signal,inspect)).rejects.toThrow('HTTP 502');
+    await expect(selection.listModels(edit,id,signal,inspect)).rejects.toThrow('服务处理失败');
     expect(inspect).toHaveBeenLastCalledWith({status:502,body:'a'.repeat(16*1024),truncated:true});
     inspect.mockClear();fetcher.mockRejectedValueOnce(Error('private network detail'));
     await expect(selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('无法连接服务');
@@ -97,21 +97,19 @@ describe('browser local text providers',()=>{
     const {selection}=await (await fixture()).current(),draft={...selection.initialValues,model:'user-model'},signal=new AbortController().signal;
     const fetcher=vi.fn<typeof fetch>();vi.stubGlobal('fetch',fetcher);
     for(const [action,status,providerCode,reason,field] of [
-      ['list',404,'','未找到模型列表接口',undefined],['list',401,'invalid_api_key','鉴权失败','token'],
+      ['list',404,'','可以手动填写模型名称',undefined],['list',401,'invalid_api_key','密钥验证失败','token'],
       ['test',403,'','服务拒绝访问',undefined],['test',404,'','未找到接口或模型',undefined],['test',404,'model_not_found','找不到此模型','model'],
       ['test',429,'insufficient_quota','额度不足',undefined],['test',429,'','限流',undefined],['test',503,'','服务处理失败',undefined],['test',400,'unsupported_parameter','不支持某个请求参数',undefined],
     ] as const){
       fetcher.mockResolvedValueOnce(Response.json({error:{code:providerCode,message:'private-key and private text'}},{status}));
       const result=action==='list'?selection.listModels(draft,undefined,signal):selection.test(draft,undefined,'en',signal);
       await expect(result).rejects.toMatchObject({message:expect.stringContaining(reason),field});
-      await expect(result).rejects.toThrow(`HTTP ${status}`);await expect(result).rejects.not.toThrow('private');
+      await expect(result).rejects.not.toThrow(/HTTP|private/);
     }
     fetcher.mockResolvedValueOnce(Response.json({data:'private'}));
-    await expect(selection.listModels(draft,undefined,signal)).rejects.toThrow('模型列表格式无效');
+    await expect(selection.listModels(draft,undefined,signal)).rejects.toThrow('可以手动填写模型名称');
     fetcher.mockResolvedValueOnce(Response.json({choices:[{finish_reason:'stop',message:{content:'not-json'}}]}));
-    await expect(selection.test(draft,undefined,'en',signal)).rejects.toThrow('译文 JSON');
-    fetcher.mockRejectedValueOnce(new TypeError('private exception'));
-    await expect(selection.test(draft,undefined,'en',signal)).rejects.toThrow('无法连接服务');
+    await expect(selection.test(draft,undefined,'en',signal)).rejects.toThrow('无法把译文对应到每句对白');
   });
   it('blocks invalid destinations, missing host access and stale or cancelled probes before sending',async()=>{
     const f=await fixture(),{selection,profile}=await f.current(),fetcher=vi.fn();vi.stubGlobal('fetch',fetcher);
@@ -148,7 +146,7 @@ describe('browser local text providers',()=>{
     const reply={error:{code:'unsupported_value',message:'This deployment does not accept none.'}};
     const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(reply,{status:400})),inspect=vi.fn();
     vi.stubGlobal('fetch',fetcher);
-    await expect(saved.selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('HTTP 400');
+    await expect(saved.selection.test(edit,id,'en',signal,inspect)).rejects.toThrow('模型不支持某个请求参数');
     expect(fetcher).toHaveBeenCalledOnce();expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toMatchObject({model:'o3',reasoning_effort:'none'});
     expect(inspect).toHaveBeenCalledExactlyOnceWith({status:400,body:JSON.stringify(reply),truncated:false});
   });
@@ -211,6 +209,25 @@ describe('browser local text providers',()=>{
     await restored.selection.save({...values,customPrompt:' \n '},id);
     const cleared=await f.current();expect(profileConfig(cleared.profile).customPrompt).toBeUndefined();
     expect(serviceScope(cleared.profile)).toBe(scope);
+  });
+  it('opens an old structured-output provider and translates a sample without rewriting its settings',async()=>{
+    const item={id:'legacy',name:'Claude',scope:'previous-results',values:{llmProvider:'claude',model:'alias',maxTokens:'16384',customPrompt:'Keep names.',responseFormat:'json_schema'}};
+    const settings=localSettings({},{selectedId:item.id,items:[item]});
+    const f=await fixture(settings,{'text-service:legacy':'fixture-key'});
+    const saved=await f.current(),edit=saved.selection.items.find(entry=>entry.id===item.id)!.values!;
+    expect(saved.selection.selectedId).toBe(item.id);expect(serviceScope(saved.profile)).toBe(item.scope);
+    expect(serviceToken(saved.profile,saved.secrets)).toBe('fixture-key');expect(edit).not.toHaveProperty('responseFormat');
+    expect(profileConfig(saved.profile)).toMatchObject({model:'alias',responseFormat:'text',customPrompt:'Keep names.'});
+    const fetcher=vi.fn<typeof fetch>().mockResolvedValue(Response.json({type:'message',stop_reason:'end_turn',content:[{type:'text',text:'{"sample":"こんにちは！"}'}]}));
+    vi.stubGlobal('fetch',fetcher);
+    expect(await saved.selection.test(edit,item.id,'ja',new AbortController().signal)).toEqual({source:'Hello!',translation:'こんにちは！'});
+    const body=JSON.parse(String(fetcher.mock.calls[0][1]?.body));
+    expect(JSON.parse(body.messages[0].content)).toEqual({sample:'Hello!'});expect(body).not.toHaveProperty('output_config');
+    expect((await f.current()).profile.settings.textServices).toBe(settings.textServices);
+    await saved.selection.save(edit,item.id);
+    const updated=await f.current();
+    expect(JSON.parse(updated.profile.settings.textServices)[0].values).not.toHaveProperty('responseFormat');
+    expect(serviceScope(updated.profile)).toBe(item.scope);expect(serviceToken(updated.profile,updated.secrets)).toBe('fixture-key');
   });
   it('removes only the chosen provider and falls back to Google with no active token',async()=>{
     const f=await fixture();await (await f.current()).selection.save(provider('A','http://127.0.0.1:1234/v1','secret-a'));

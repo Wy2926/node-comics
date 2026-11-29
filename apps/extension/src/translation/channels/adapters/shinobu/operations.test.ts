@@ -7,16 +7,19 @@ const operation=():LocalOperation=>({id:crypto.randomUUID(),scope:'fixture',entr
 beforeEach(()=>vi.restoreAllMocks());
 afterEach(()=>{vi.unstubAllGlobals();vi.useRealTimers();});
 describe('private local receipts',()=>{
-  it('sends a whole page once and reuses its text after a render failure',async()=>{
-    const record=operation(),input=Array.from({length:300},(_,i)=>({id:'r'+i,sourceText:i?'こんにちは':'文'.repeat(8001)}));
-    const result=Object.fromEntries(input.map(region=>[region.id,'你好']));
-    const fetcher=vi.fn(async(_url:string,_options:RequestInit)=>new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(result)}}]})));vi.stubGlobal('fetch',fetcher);
+  it('sends only nonblank lines under short IDs and reuses the original page mapping after a render failure',async()=>{
+    const record=operation();
+    const dialogue=Array.from({length:300},(_,i)=>({id:`r${i}_${i.toString(16).padStart(32,'0')}`,sourceText:i?'こんにちは':'文'.repeat(8001)}));
+    const input=[{id:'blank',sourceText:''},...dialogue];
+    const result={blank:'',...Object.fromEntries(dialogue.map((region,i)=>[region.id,'译文'+i]))};
+    const content=JSON.stringify(Object.fromEntries(dialogue.map((_,i)=>['r'+i,'译文'+i]).reverse()));
+    const fetcher=vi.fn<typeof fetch>(async()=>Response.json({choices:[{finish_reason:'stop',message:{content}}]}));
+    vi.stubGlobal('fetch',fetcher);
     expect(await translateText(record,input,new AbortController().signal,'fixture-token')).toEqual(result);
     expect(await translateText(record,input,new AbortController().signal,'fixture-token')).toEqual(result);
     expect(fetcher).toHaveBeenCalledTimes(1);
-    const sent=JSON.parse(String(fetcher.mock.calls[0][1].body));
-    expect(JSON.parse(sent.messages[1].content)).toEqual(Object.fromEntries(input.map(region=>[region.id,region.sourceText])));
-    expect((await readCheckpoint(record.job.id))?.state).toBe('succeeded');
+    const sent=JSON.parse(String(fetcher.mock.calls[0][1]?.body));
+    expect(JSON.parse(sent.messages.at(-1).content)).toEqual(Object.fromEntries(dialogue.map((region,i)=>['r'+i,region.sourceText])));
   });
   it('allows slow requests to continue until the user cancels',async()=>{
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});

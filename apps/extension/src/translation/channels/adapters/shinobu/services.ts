@@ -3,22 +3,20 @@ import {requireHostAccess} from '../../../../host-permissions';
 import {msg} from '../../../../i18n/runtime';
 import {readChannelCredentials,updateChannelSettings,writeChannelSecrets} from '../../configuration';
 import {ChannelServiceError,type ChannelProfile,type ChannelServiceSelection} from '../../contracts';
-import {configValues,parseConfig,draftConfig,serviceEndpoint,serviceFields,changeServiceValues,type ShinobuConfig} from './config';
+import {parseConfig,draftConfig,serviceEndpoint,serviceFields,changeServiceValues,type ShinobuConfig} from './config';
 import {providerPreset} from './providers';
 import {errorMessage,serviceError} from './errors';
 import {listModels} from './text/models';
-import {llmTranslate} from './text/openai-compatible';
-import {anthropicTranslate} from './text/anthropic';
+import {llmTranslate} from './text/llm';
 import {redactProbeText} from './text/llm-http';
 
 interface TextService {id:string;name:string;scope:string;values:Record<string,string>}
 interface Services {selectedId:string;items:TextService[]}
 const secretKey=(id:string)=>'text-service:'+id;
 export const fontPreferenceKey=(profile:ChannelProfile)=>'local-fonts:'+profile.id;
-const textValues=(config:ShinobuConfig)=>{
-  const {backend:_backend,ocrFilter:_filter,...text}=configValues(config);
-  return text;
-};
+function textValues({backend,ocrFilter,responseFormat,...values}:ShinobuConfig):Record<string,string>{
+  return Object.fromEntries(Object.entries(values).map(([key,value])=>[key,value===undefined?'':String(value)]));
+}
 export function readServices(profile:ChannelProfile):Services{
     try{
       const items:TextService[]=JSON.parse(profile.settings.textServices);
@@ -100,10 +98,11 @@ export function serviceSelection(profile:ChannelProfile,secrets:Record<string,st
       return probe(values,id,signal,endpoint.baseUrl,true,(token,signal)=>listModels(endpoint,token,signal,inspect));
     },
     async test(values,id,language,signal,inspect){
-      const config=draftConfig(values),translate=config.protocol==='anthropic'?anthropicTranslate:llmTranslate;
+      const config=draftConfig(values);
       return probe(values,id,signal,config.baseUrl,false,async(token,signal)=>{
-        const {sample}=await translate(config,{sample:language==='ja'?'Hello!':'こんにちは！'},language,token,signal,fetch,inspect);
-        return redactProbeText(sample,token);
+        const source=language==='ja'?'Hello!':'こんにちは！';
+        const {sample}=await llmTranslate(config,{sample:source},language,token,signal,fetch,inspect);
+        return {source,translation:redactProbeText(sample,token)};
       });
     },
     async select(id){

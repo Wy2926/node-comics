@@ -1,9 +1,12 @@
 import 'fake-indexeddb/auto';
-import {afterEach,expect,it,vi} from 'vitest';
+import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {emptyPage} from '../../../../reader/model';
 import {ShinobuRuntime} from './runtime';
 import {parseConfig} from './config';
-import {entryOperations,readCheckpoint,saveCheckpoint,saveOperation} from './operations';
+import * as operations from './operations';
+import {createHost} from './host';
+import * as engine from './engine';
+import {translateText} from './text/execute';
 import {openTranslationBindings} from '../../../../comics/repositories/translation-bindings';
 import type {Job} from '../../../../types';
 import {localHostRequest} from '../../host-client';
@@ -11,16 +14,19 @@ import {getDictionary,getLocale,installDictionary} from '../../../../i18n/runtim
 import french from '../../../../i18n/dictionaries/fr.json';
 import * as assets from '../../../../storage/local-assets/store';
 import {defaultTranslationFont} from '../../../../../../../shared/translation-fonts';
+import {decodedImage,transferLocks} from '../../../../../tests/channel-transfer-fixture';
+import {admissionLock,executionLock} from './locks';
 vi.mock('../../host-client',()=>({localHostRequest:vi.fn(async()=>{})}));
+const {entryOperations,readCheckpoint,saveCheckpoint,saveOperation}=operations;
 
 function png(width=900,height=1200){
   const header=new Uint8Array(33);header.set([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]);
   const view=new DataView(header.buffer);view.setUint32(16,width);view.setUint32(20,height);
   return new Blob([header],{type:'image/png'});
 }
-afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks();vi.clearAllMocks();});
+beforeEach(()=>{transferLocks();});
+afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks();vi.mocked(localHostRequest).mockReset();});
 it.each(['zh-Hans','zh-Hant','ja','ko','en','es'])('admits %s without persisting the task token',async language=>{
-  vi.stubGlobal('navigator',{locks:{query:async()=>({held:[],pending:[]}),request:async(_name:string,options:unknown,callback?:(lock:unknown)=>Promise<unknown>)=>typeof options==='function'?options():callback!({})}});
   const runtime=new ShinobuRuntime({key:crypto.randomUUID()},{language,getBlob:async()=>png(1000,13000),onJobs:async()=>{},onChange:()=>{},isCurrent:()=>true},parseConfig({}),defaultTranslationFont(language)!.id,'task-fixture-token');
   const target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('long.png',1000,13000),blobKey:'fixture-long-image'}};
   await runtime.manual(target);
@@ -43,7 +49,6 @@ it('does not read images, create operations or dispatch automatic/manual work fo
   expect(getBlob).not.toHaveBeenCalled();expect(onJobs).not.toHaveBeenCalled();expect(localHostRequest).not.toHaveBeenCalled();
 });
 it('offers resource management before admission, and alongside manual retry for a saved font failure',async()=>{
-  vi.stubGlobal('navigator',{locks:{query:async()=>({held:[]}),request:async(_name:string,run:()=>unknown)=>run()}});
   const getBlob=vi.fn(async()=>png());
   const runtime=new ShinobuRuntime({key:crypto.randomUUID()},{language:'ja',getBlob,onJobs:async()=>{},onChange:()=>{},isCurrent:()=>true},parseConfig({}),'klee-one');
   const target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('page.png',900,1200),blobKey:'original'}};
@@ -58,39 +63,21 @@ it('offers resource management before admission, and alongside manual retry for 
     expect(runtime.stateFor(target,true)).toMatchObject({manageResources:true,retryAction:'translate',code:'FONT_UNAVAILABLE'});
   }finally{runtime.dispose();}
 });
-it('reports a definite host startup failure while leaving a lost acknowledgement for recovery',async()=>{
-  vi.stubGlobal('navigator',{locks:{query:async()=>({held:[]}),request:async(_name:string,run:()=>unknown)=>run()}});
+it('retries a host startup failure after its automatic window closes and leaves a lost acknowledgement for recovery',async()=>{
   const runtime=new ShinobuRuntime({key:crypto.randomUUID()},{language:'zh-Hans',getBlob:async()=>png(),onJobs:async()=>{},onChange:()=>{},isCurrent:()=>true},parseConfig({}),'noto-sans-cjk');
   const target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('test.png',900,1200),blobKey:'test'}};
   try{
     vi.mocked(localHostRequest).mockRejectedValueOnce(Error('LOCAL_HOST_UNAVAILABLE')).mockRejectedValueOnce(Error('Lost acknowledgement'));
     await runtime.manual(target);
     expect(runtime.stateFor(target,true)).toMatchObject({kind:'error',code:'LOCAL_HOST_UNAVAILABLE',message:'翻译执行页面无法打开，请重新尝试。'});
+    const automatic=new AbortController();
+    await runtime.submit([target],()=>!automatic.signal.aborted);
+    automatic.abort();
     await runtime.manual(target);
     expect(runtime.stateFor(target,true)?.kind).toBe('translating');expect(localHostRequest).toHaveBeenCalledTimes(2);
   }finally{runtime.dispose();}
 });
-it('retries a failed text request after the previous automatic window was cancelled, without reopening the runtime',async()=>{
-  vi.stubGlobal('navigator',{locks:{query:async()=>({held:[],pending:[]}),request:async(_name:string,options:unknown,callback?:(lock:unknown)=>Promise<unknown>)=>typeof options==='function'?options():callback!({})}});
-  const runtime=new ShinobuRuntime({key:crypto.randomUUID()},{language:'zh-Hans',getBlob:async()=>png(),onJobs:async()=>{},onChange:()=>{},isCurrent:()=>true},parseConfig({}),'noto-sans-cjk');
-  const target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('fixture.png',900,1200),blobKey:'retry-fixture'}};
-  try{
-    await runtime.manual(target);
-    const [first]=await entryOperations(target.entryId);
-    await saveOperation({...first,job:{...first.job,status:'failed',error:{code:'TEXT_RATE_LIMIT',message:'Previous request failed'}}});
-    const automatic=new AbortController();
-    await runtime.submit([target],()=>!automatic.signal.aborted);
-    expect(runtime.stateFor(target,true)).toMatchObject({kind:'error',retryable:true});
-    automatic.abort();
-    await runtime.manual(target);
-    const [retried]=await entryOperations(target.entryId);
-    expect(retried.job.id).not.toBe(first.job.id);
-    expect(retried.job.status).toBe('running');
-    expect(localHostRequest).toHaveBeenCalledTimes(2);
-  }finally{runtime.dispose();}
-});
 it('reuses translated text after a render failure only if the prompt still matches',async()=>{
-  vi.stubGlobal('navigator',{locks:{query:async()=>({held:[]}),request:async(_name:string,run:()=>unknown)=>run()}});
   const scope={key:crypto.randomUUID()},target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('page.png',900,1200),blobKey:'original'}};
   const retry=async(customPrompt:string)=>{
     const config=parseConfig({provider:'llm',baseUrl:'http://model.home/v1',model:'fixture',customPrompt});
@@ -103,11 +90,48 @@ it('reuses translated text after a render failure only if the prompt still match
   expect(await readCheckpoint((await retry('Formal tone.')).job.id)).toMatchObject({result});
   expect(await readCheckpoint((await retry('Casual tone.')).job.id)).toBeUndefined();
 });
+it('retries an invalid reply once across two readers even while the failed host is still cleaning up',async()=>{
+  decodedImage();
+  const scope={key:crypto.randomUUID()},getBlob=vi.fn(async()=>png());
+  const config=parseConfig({provider:'llm',baseUrl:'http://model.home/v1',model:'fixture'});
+  const create=()=>new ShinobuRuntime(scope,{language:'en',getBlob,onJobs:async()=>{},onChange:()=>{},isCurrent:()=>true},config,'comic-relief');
+  const first=create(),second=create(),target={entryId:crypto.randomUUID(),mode:'classic' as const,page:{...emptyPage('page.png',900,1200),blobKey:'original'}};
+  const host=await createHost(()=>{});
+  vi.mocked(localHostRequest).mockImplementation((_,message)=>host.dispatch(message));
+  const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({choices:[{finish_reason:'stop',message:{content:'{"r0":"Hello"}'}}]}))
+    .mockResolvedValueOnce(Response.json({choices:[{finish_reason:'stop',message:{content:'{"r0":"Hello","r1":"Goodbye"}'}}]}));
+  vi.stubGlobal('fetch',fetcher);
+  vi.spyOn(engine,'runImage').mockImplementation(async(record,source,signal,token)=>{
+    await translateText(record,[{id:'region_a',sourceText:'こんにちは'},{id:'region_b',sourceText:'またね'}],signal,token);return source;
+  });
+  // 宿主已持久化失败，读者此刻能看见重试按钮，但宿主尚未释放执行锁。
+  const cleaning=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),releaseInput=operations.releaseInput;
+  vi.spyOn(operations,'releaseInput').mockImplementationOnce(async id=>{
+    cleaning.resolve();await release.promise;return releaseInput(id);
+  });
+  try{
+    await first.manual(target);await cleaning.promise;
+    const [failed]=await entryOperations(target.entryId);
+    await Promise.all([first.restore([target]),second.restore([target])]);
+    expect(first.stateFor(target,true)).toMatchObject({code:'TEXT_OUTPUT_INVALID',retryable:true});
+    const retries=Promise.all([first.manual(target),second.manual(target)]);
+    await vi.waitFor(async()=>expect((await navigator.locks.query()).pending?.some(lock=>lock.name===executionLock)).toBe(true));
+    expect(getBlob).toHaveBeenCalledOnce();expect(fetcher).toHaveBeenCalledOnce();
+    release.resolve();await retries;
+    await navigator.locks.request(executionLock,()=>{});
+    const [retried]=await entryOperations(target.entryId);
+    expect(retried.job.id).not.toBe(failed.job.id);expect(retried.job.status).toBe('succeeded');
+    expect(fetcher).toHaveBeenCalledTimes(2);expect(localHostRequest).toHaveBeenCalledTimes(2);
+  }finally{
+    release.resolve();first.dispose();second.dispose();await navigator.locks.request(executionLock,()=>{});
+    await host.dispose();
+  }
+});
 it.each(['automatic','manual'] as const)('cancels %s preparation when its own lifetime ends',async kind=>{
   const admission=Promise.withResolvers<void>();
   vi.stubGlobal('navigator',{locks:{query:async()=>({held:[],pending:[]}),request:async(name:string,options:unknown,callback?:(lock:unknown)=>Promise<unknown>)=>{
     try{return await (typeof options==='function'?options():callback!({}));}
-    finally{if(name==='nc-shinobu-admission')admission.resolve();}
+    finally{if(name===admissionLock)admission.resolve();}
   }}});
   vi.spyOn(assets,'assetRecord').mockImplementation(async asset=>({id:asset.sha256,offset:asset.bytes,state:'ready',updatedAt:Date.now()}));
   const automatic=new AbortController();let live=true;

@@ -31,6 +31,7 @@ export interface ChannelOptions {
 }
 /** 仅配置弹窗按需接收脱敏的 HTTP 正文预览，不随任务、配置或日志保存。 */
 export interface ServiceResponse {status:number;body:string;truncated:boolean}
+export interface ServiceTestResult {source:string;translation:string}
 export type InspectResponse=(response:ServiceResponse)=>void;
 /** Adapter-owned named text services; the UI never reads or stores their saved credentials. */
 export interface ChannelServiceSelection {
@@ -43,7 +44,7 @@ export interface ChannelServiceSelection {
   fields(values:Record<string,string>):readonly ChannelField[];
   changeValues(previous:Record<string,string>,next:Record<string,string>):Record<string,string>;
   listModels(values:Record<string,string>,id:string|undefined,signal:AbortSignal,inspect?:InspectResponse):Promise<string[]>;
-  test(values:Record<string,string>,id:string|undefined,language:string,signal:AbortSignal,inspect?:InspectResponse):Promise<string>;
+  test(values:Record<string,string>,id:string|undefined,language:string,signal:AbortSignal,inspect?:InspectResponse):Promise<ServiceTestResult>;
   select(id:string):Promise<void>;
   save(values:Record<string,string>,id?:string):Promise<void>;
   remove(id:string):Promise<void>;

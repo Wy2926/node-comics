@@ -1,9 +1,8 @@
 import {describe,it,expect,vi} from 'vitest';
-import {llmRequest,parseTranslation} from './protocol';
+import {parseTranslation} from './protocol';
 import {parseConfig,needsInternet} from '../config';
-import {llmTranslate} from './openai-compatible';
+import {llmRequest,llmTranslate} from './llm';
 import {googleTranslate} from './google';
-import {anthropicRequest} from './anthropic';
 import {localFailureCode} from '../failure-code';
 import {errorMessage} from '../errors';
 import {translationNotice} from '../../../../notice';
@@ -11,25 +10,25 @@ const config=parseConfig({provider:'llm',baseUrl:'http://127.0.0.1:1234/v1',mode
 describe('Shinobu text boundary',()=>{
   it('supports basic Chat Completions without overriding the service defaults',()=>{
     const request=llmRequest(config,{a:'こんにちは'},'zh-Hans');
-    expect(request).toMatchObject({model:config.model,stream:false});
-    expect(request).not.toHaveProperty('reasoning_effort');
-    expect(request).not.toHaveProperty('max_tokens');expect(request).not.toHaveProperty('response_format');expect(request).not.toHaveProperty('temperature');expect(request).not.toHaveProperty('max_completion_tokens');
+    expect(request).toEqual({model:config.model,stream:false,messages:expect.any(Array)});
     expect(needsInternet(config)).toBe(false);expect(needsInternet(parseConfig({}))).toBe(true);
   });
-  it('only sends an explicitly selected token limit and structured-output capability',()=>{
-    const request=llmRequest({...config,maxTokens:32768,tokenField:'max_completion_tokens',responseFormat:'json_schema'},{a:'はい'},'zh-Hant');
+  it('ignores the old JSON object format while keeping the selected token limit',()=>{
+    const settings=parseConfig({provider:'llm',baseUrl:config.baseUrl,model:config.model,maxTokens:'32768',tokenField:'max_completion_tokens',responseFormat:'json_object'});
+    const request=llmRequest(settings,{a:'はい'},'zh-Hant');
     expect(request).toHaveProperty('max_completion_tokens',32768);expect(request).not.toHaveProperty('max_tokens');
-    expect(request.response_format).toMatchObject({type:'json_schema',json_schema:{schema:{required:['a'],additionalProperties:false}}});
+    expect(request).not.toHaveProperty('response_format');
+    expect(request.messages[0].content).toContain('exactly the input IDs');
   });
   it('adds multiline preferences to both system prompts while keeping the language, output rules and dialogue intact',()=>{
     const input={a:'「ソラ！」',b:'Wait!'},customPrompt='Keep “Sora” as a name.\nUse informal speech.';
     const defaults=llmRequest(config,input,'es').messages;
     const chat=llmRequest({...config,customPrompt},input,'es').messages;
-    const native=anthropicRequest({...config,protocol:'anthropic',maxTokens:1024,customPrompt},input,'es');
+    const native=llmRequest({...config,protocol:'anthropic',maxTokens:1024,customPrompt},input,'es');
     expect(chat[0].role).toBe('system');
     expect(chat[0].content).toContain(defaults[0].content);
     expect(chat[0].content).toContain(customPrompt);
-    expect(native.system).toBe(chat[0].content);
+    expect(native).toHaveProperty('system',chat[0].content);
     expect(chat.slice(1)).toEqual([{role:'user',content:JSON.stringify(input)}]);
     expect(native.messages).toEqual(chat.slice(1));
   });
@@ -44,7 +43,7 @@ describe('Shinobu text boundary',()=>{
   });
   it('requires exactly one unambiguous string value per input ID',()=>{
     expect(parseTranslation('```json\n{"a":"你好\\n世界"}\n```',{a:'hello'})).toEqual({a:'你好\n世界'});
-    for(const value of ['{"a":"x","a":"y"}','{"a":42}','{"b":"x"}','{"a":"x",}','{"a":""}','{"a":"x"} trailing','{"a":"x","b":"y"}'])expect(()=>parseTranslation(value,{a:'hello'})).toThrow('TEXT_OUTPUT_INVALID');
+    for(const value of ['{}','{"a":"x","a":"y"}','{"a":42}','{"b":"x"}','{"a":"x",}','{"a":""}','{"a":"x"} trailing','{"a":"x","b":"y"}'])expect(()=>parseTranslation(value,{a:'hello'})).toThrow('TEXT_OUTPUT_INVALID');
   });
   it('keeps secrets and text out of URLs and refuses partial LLM responses',async()=>{
     const fetcher=vi.fn().mockResolvedValue(new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'{"a":"你好"}'}}]})));
@@ -65,7 +64,7 @@ describe('Shinobu text boundary',()=>{
     const request=fetcher.mock.calls[0] as unknown as [string,{body:URLSearchParams}];
     expect(request[1].body.get('tl')).toBe(language);expect(request[1].body.get('sl')).toBe('auto');
     expect(llmRequest(config,{a:'你好'},language).messages[0].content).toContain('into '+name);
-    expect(anthropicRequest({...config,llmProvider:'claude',protocol:'anthropic',maxTokens:16384},{a:'你好'},language).system).toContain('into '+name);
+    expect(llmRequest({...config,llmProvider:'claude',protocol:'anthropic',maxTokens:16384},{a:'你好'},language)).toHaveProperty('system',expect.stringContaining('into '+name));
   });
   it('never sends unsupported targets to a text service or substitutes Chinese',async()=>{
     const fetcher=vi.fn();

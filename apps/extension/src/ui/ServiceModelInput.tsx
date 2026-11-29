@@ -4,8 +4,8 @@ import {msg} from '../i18n/runtime';
 import type {ChannelField} from '../translation/channels/contracts';
 import {useSelectPopover} from './useSelectPopover';
 
-export function ServiceModelInput({field,value,models,busy,disabled,invalid,onChange,onFetch}:{
-  field:ChannelField;value:string;models?:readonly string[];busy:boolean;disabled:boolean;invalid:boolean;onChange:(id:string)=>void;onFetch:()=>void;
+export function ServiceModelInput({field,value,models,busy,disabled,error,onChange,onFetch}:{
+  field:ChannelField;value:string;models?:readonly string[];busy:boolean;disabled:boolean;error?:string;onChange:(id:string)=>void;onFetch:()=>void;
 }){
   const id=useId(),popupId=id+'-options',input=useRef<HTMLInputElement>(null),anchor=useRef<HTMLDivElement>(null),list=useRef<HTMLDivElement>(null);
   const [open,setOpen]=useState(false),[filter,setFilter]=useState(''),[active,setActive]=useState(-1),touch=useRef(false);
@@ -43,7 +43,7 @@ export function ServiceModelInput({field,value,models,busy,disabled,invalid,onCh
     <div className="nc-model-input-row">
       <div className="nc-model-combo" ref={anchor}>
         <input ref={input} id={id} role="combobox" aria-autocomplete="list" aria-expanded={expanded} aria-controls={popupId}
-          aria-activedescendant={expanded&&active>=0&&options[active]?popupId+'-'+active:undefined} aria-describedby={id+'-hint'} aria-invalid={invalid||undefined}
+          aria-activedescendant={expanded&&active>=0&&options[active]?popupId+'-'+active:undefined} aria-describedby={id+'-hint'} aria-invalid={error?true:undefined}
           data-field="model" value={value} disabled={disabled} required maxLength={field.maxLength} placeholder={field.placeholder} autoComplete="off" spellCheck={false}
           onClick={()=>{if(!expanded&&models)show();}} onBlur={()=>{if(!touch.current)close();}} onKeyDown={keyDown}
           onChange={event=>{const next=event.target.value;onChange(next);setFilter(next.trim().toLowerCase());setActive(-1);setOpen(true);}}/>
@@ -54,7 +54,7 @@ export function ServiceModelInput({field,value,models,busy,disabled,invalid,onCh
       </div>
       <button className="button secondary small" type="button" disabled={busy||disabled} onClick={onFetch}><Icon name="refresh" size={16}/>{msg('获取模型')}</button>
     </div>
-    <small id={id+'-hint'} className="nc-muted">{msg('可从列表选择，也可直接填写模型 ID。')}</small>
+    <small id={id+'-hint'} className={error?'error':'nc-muted'} role={error?'alert':undefined}>{error||msg('可从列表选择，也可直接填写模型 ID。')}</small>
     <div ref={list} id={popupId} popover="manual" hidden={!expanded} role="listbox" aria-label={msg('搜索模型')} className="nc-select-list nc-model-list"
       data-popover-fallback-open={expanded&&typeof HTMLElement.prototype.showPopover!=='function'||undefined}
       onPointerDown={event=>{if(event.pointerType==='touch')touch.current=true;else event.preventDefault();}} onMouseDown={event=>event.preventDefault()}

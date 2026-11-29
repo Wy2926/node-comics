@@ -18,7 +18,7 @@ export type Thinking=typeof thinkingValues[number];
 export interface ThinkingSettings {llmProvider:LlmProvider;protocol:LlmProtocol;thinkingFormat:ThinkingFormat;thinking:Thinking;thinkingBudget?:number;}
 export function providerPreset(provider:LlmProvider):Record<string,string>{
   const preset=provider==='custom'?undefined:llmProviders[provider];
-  return {llmProvider:provider,name:preset?.label??'',baseUrl:preset?.baseUrl??'',model:'',token:'',protocol:provider==='claude'?'anthropic':'openai',thinking:'auto',thinkingFormat:'openai',tokenField:provider==='openai'||provider==='xiaomi'?'max_completion_tokens':'max_tokens',responseFormat:'text',temperature:'',maxTokens:provider==='claude'?'16384':''};
+  return {llmProvider:provider,name:preset?.label??'',baseUrl:preset?.baseUrl??'',model:'',token:'',protocol:provider==='claude'?'anthropic':'openai',thinking:'auto',thinkingFormat:'openai',tokenField:provider==='openai'||provider==='xiaomi'?'max_completion_tokens':'max_tokens',temperature:'',maxTokens:provider==='claude'?'16384':''};
 }
 
 export function thinkingWire({protocol,llmProvider,thinkingFormat}:Pick<ThinkingSettings,'protocol'|'llmProvider'|'thinkingFormat'>){

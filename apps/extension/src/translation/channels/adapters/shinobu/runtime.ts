@@ -17,16 +17,17 @@ import {TEXT_PROTOCOL_REVISION} from './text/protocol';
 import {errorMessage,localStageLabel} from './errors';
 import {knownLocalCode,localFailureCode} from './failure-code';
 import {supportsLocalLanguage} from './languages';
-import {executionLock,launchLock,operationLock} from './locks';
+import {admissionLock,executionLock,launchLock,operationLock} from './locks';
 import {readOperation,saveOperation,readCheckpoint,saveCheckpoint,releaseInput,type LocalOperation} from './operations';
 export const digest=(value:unknown)=>new Sha256().update(new TextEncoder().encode(JSON.stringify(value))).digest();
 const localError=(code:string)=>({kind:'error' as const,code,message:errorMessage(code),manageResources:['ASSET_MISSING','ASSET_CORRUPT','FONT_UNAVAILABLE'].includes(code)});
 export class ShinobuRuntime implements ChannelRuntime{
   private admissionError?:string;private resources?:BroadcastChannel;
-  private records=new Map<string,LocalOperation>();private targets:ReadingTarget[]=[];private stopped=false;private pumping=false;private check:(target:ReadingTarget)=>boolean=()=>true;
+  private records=new Map<string,LocalOperation>();private targets:ReadingTarget[]=[];private pumping=false;private check:(target:ReadingTarget)=>boolean=()=>true;
+  private readonly lifetime=new AbortController();
   private delivered=new Map<string,Job>();
   constructor(readonly scope:TranslationScope,private options:RuntimeOptions,private config:ShinobuConfig,private fontId:string,private token=''){}
-  private current=()=>!this.stopped&&this.options.isCurrent();
+  private current=()=>!this.lifetime.signal.aborted&&this.options.isCurrent();
   private id=(target:ReadingTarget)=>digest([this.scope.key,this.options.language,targetKey(target.entryId,target.page,target.mode)]);
   private changed=()=>{if(this.current())this.options.onChange();};
   private needs=(target:ReadingTarget)=>this.check(target)&&!this.records.has(this.id(target))&&!this.delivered.has(this.id(target))&&!pageTranslation(target.page,target.mode,this.options.language,this.scope.key).latest;
@@ -84,7 +85,7 @@ export class ShinobuRuntime implements ChannelRuntime{
       const assets=[...modelAssets,fullFont(this.fontId)];
       if((await Promise.all(assets.map(assetRecord))).some(record=>record?.state!=='ready'))this.admissionError='ASSET_MISSING';
       if(this.admissionError){this.changed();return;}
-      await navigator.locks.request('nc-shinobu-admission',{ifAvailable:true},async lock=>{
+      await navigator.locks.request(admissionLock,{ifAvailable:true},async lock=>{
         if(!lock||(await navigator.locks.query()).held?.some(l=>l.name===executionLock)||!this.current()||!this.check(target))return;
         const existing=await readOperation(this.id(target));if(existing){await this.adopt(existing);return;}
         await this.begin(target,undefined,()=>this.current()&&this.check(target));
@@ -132,11 +133,28 @@ export class ShinobuRuntime implements ChannelRuntime{
   }
   async manual(target:ReadingTarget){
     if(!supportsLocalLanguage(this.options.language))throw Error(errorMessage('TEXT_LANGUAGE_UNSUPPORTED'));
+    if(!this.current())return;
     this.admissionError=undefined;
-    await navigator.locks.request('nc-shinobu-admission',async()=>{
-      if((await navigator.locks.query()).held?.some(l=>l.name===executionLock))throw Error(errorMessage('LOCAL_BUSY'));
-      const previous=await readOperation(this.id(target));await this.begin(target,previous);
-    });
+    const id=this.id(target),signal=this.lifetime.signal;
+    const requested=this.records.get(id)??await readOperation(id);
+    try{
+      await navigator.locks.request(admissionLock,{signal},async()=>{
+        if(!this.current())return;
+        let previous=await readOperation(id);
+        // 等待期间其他入口已重试或完成了这一页，只接收最新结果，避免重复送译。
+        if(previous?.job.id!==requested?.job.id||previous?.job.status!==requested?.job.status){
+          if(previous)await this.adopt(previous);
+          return;
+        }
+        if(previous?.job.status==='running'){
+          previous=await this.recover(previous);
+          if(previous.job.error?.code!=='INTERRUPTED'){await this.adopt(previous);return;}
+        }
+        // 占住准入位置，让当前页收尾。执行锁要在派发前释放，否则宿主页无法接手。
+        await navigator.locks.request(executionLock,{signal},()=>{});
+        await this.begin(target,previous);
+      });
+    }catch(error){if(!signal.aborted)throw error;}
   }
   async wait(signal:AbortSignal){signal.throwIfAborted();if(!this.hasPending)return false;await new Promise<void>(resolve=>setTimeout(resolve,750));signal.throwIfAborted();await this.refresh();return this.hasPending;}
   async refresh(){
@@ -161,7 +179,7 @@ export class ShinobuRuntime implements ChannelRuntime{
     if(this.admissionError)return {...localError(this.admissionError),retryable:this.admissionError!=='ASSET_MISSING'};
     return active?{kind:'waiting',message:msgWait()}:undefined;
   }
-  dispose(){this.stopped=true;this.resources?.close();this.targets=[];this.delivered.clear();}
+  dispose(){this.lifetime.abort();this.resources?.close();this.targets=[];this.delivered.clear();}
 }
 import {msg} from '../../../../i18n/runtime';
 const msgTranslate=()=>msg('翻译中');const msgWait=()=>msg('等待翻译');
