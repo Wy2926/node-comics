@@ -21,3 +21,24 @@ export function attributes(tag: string) {
 export const textContent = (html: string) => decodeText(html.replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
 export const hasClass = (attrs: Record<string, string>, name: string) => attrs.class?.split(/\s+/).includes(name);
 export const tags = (html: string, tag: string) => [...html.matchAll(new RegExp('<' + tag + '\\b[^>]*>', 'gi'))].map(match => attributes(match[0]));
+
+/** 同名容器可能嵌套，读到配对的结束标签才能交付完整内容。 */
+export function createHtmlRegions(siteName: string) {
+  return function regions(html: string, tag: string, select: (attrs: Record<string, string>) => boolean) {
+    const result: Array<{attrs: Record<string, string>; body: string}> = [];
+    let selected: {attrs: Record<string, string>; bodyStart: number} | undefined, depth = 0;
+    for (const token of html.matchAll(new RegExp(`<\\/?${tag}\\b[^>]*>`, 'gi'))) {
+      if (/^<\//.test(token[0])) {
+        if (selected && --depth === 0) {
+          result.push({attrs: selected.attrs, body: html.slice(selected.bodyStart, token.index)}); selected = undefined;
+        }
+      } else if (selected) depth++;
+      else {
+        const attrs = attributes(token[0]);
+        if (select(attrs)) {selected = {attrs, bodyStart: token.index! + token[0].length}; depth = 1;}
+      }
+    }
+    if (selected) throw Error(`${siteName} 页面结构不完整。`);
+    return result;
+  };
+}

@@ -1,4 +1,4 @@
-import {attributes, hasClass, tags} from '../html';
+import {createHtmlRegions, hasClass, tags} from '../html';
 import type {MangaThemesiaLocation, MangaThemesiaSite} from './config';
 
 export function mangaThemesiaHtml(site: MangaThemesiaSite) {
@@ -16,24 +16,7 @@ export function mangaThemesiaHtml(site: MangaThemesiaSite) {
     if (!loc) throw Error(`${site.name} 来源地址无效。`);
     return loc;
   }
-  /** Inert balanced containers, bounded by the caller's response budget. */
-  function regions(html: string, tag: string, select: (attrs: Record<string, string>) => boolean) {
-    const result: Array<{attrs: Record<string, string>; body: string}> = [];
-    let selected: {attrs: Record<string, string>; bodyStart: number} | undefined, depth = 0;
-    for (const token of html.matchAll(new RegExp(`<\\/?${tag}\\b[^>]*>`, 'gi'))) {
-      if (/^<\//.test(token[0])) {
-        if (selected && --depth === 0) {
-          result.push({attrs: selected.attrs, body: html.slice(selected.bodyStart, token.index)}); selected = undefined;
-        }
-      } else if (selected) depth++;
-      else {
-        const attrs = attributes(token[0]);
-        if (select(attrs)) {selected = {attrs, bodyStart: token.index! + token[0].length}; depth = 1;}
-      }
-    }
-    if (selected) throw Error(`${site.name} 页面结构不完整。`);
-    return result;
-  }
+  const regions = createHtmlRegions(site.name);
   const byClass = (html: string, tag: string, name: string) => one(regions(html, tag, a => !!hasClass(a, name)), name).body;
   const byId = (html: string, tag: string, id: string) => one(regions(html, tag, a => a.id === id), id).body;
   function canonical(html: string, expected: MangaThemesiaLocation) {
